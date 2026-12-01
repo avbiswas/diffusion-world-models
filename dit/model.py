@@ -14,6 +14,11 @@ Our additions (small):
     embedding and an embedding of how many frames ahead of the window's last frame it sits.
     These tokens take the place of the text prompt; a dropped anchor is a learned null image.
     Attention stays block-causal over the video: the anchor is conditioning, not a frame.
+    anchor_mode="concat" (image-to-video style, as in SVD / Wan-I2V): the anchor latent is instead
+    stacked onto every frame as extra input channels (+ a presence mask channel), so each patch sees
+    the anchor at its own location; each frame's distance to the anchor is embedded and added to
+    its timestep embedding (the same path as actions). Cross-attention cannot align positions here:
+    video tokens only get RoPE inside self-attention.
 """
 import torch
 import torch.nn as nn
@@ -62,10 +67,14 @@ class AnchorEncoder(nn.Module):
 
 
 class WorldDiT(nn.Module):
-    def __init__(self, use_actions=False, use_anchor=False, anchor_max_ahead=64, **cfg):
+    def __init__(self, use_actions=False, use_anchor=False, anchor_max_ahead=64, anchor_mode="xattn", **cfg):
         super().__init__()
-        if use_anchor:
+        self.anchor_mode = anchor_mode if use_anchor else None
+        if self.anchor_mode == "xattn":
             cfg.setdefault("text_dim", 256)      # anchor tokens carry a whole frame: wider than the null token
+        if self.anchor_mode == "concat":
+            lat = cfg.get("out_channels", DEFAULT["out_channels"])
+            cfg.setdefault("in_channels", 2 * lat + 1)   # noisy frame | anchor | presence mask
         self.cfg = {**DEFAULT, **cfg}
         self.backbone = SkyReelsV2Transformer3DModel(**self.cfg)
         dim = self.cfg["num_attention_heads"] * self.cfg["attention_head_dim"]
@@ -74,9 +83,12 @@ class WorldDiT(nn.Module):
         self.null_ctx = nn.Parameter(torch.zeros(1, 1, self.cfg["text_dim"]))
         self.use_anchor = use_anchor
         self.anchor_max_ahead = anchor_max_ahead
-        if use_anchor:
+        if self.anchor_mode == "xattn":
             self.anchor_embed = AnchorEncoder(self.cfg["in_channels"], self.cfg["text_dim"],
                                               max_ahead=anchor_max_ahead)
+        if self.anchor_mode == "concat":
+            self.ahead_embed = nn.Sequential(nn.Embedding(anchor_max_ahead + 64 + 1, dim), nn.SiLU(), nn.Linear(dim, dim))
+            nn.init.zeros_(self.ahead_embed[-1].weight); nn.init.zeros_(self.ahead_embed[-1].bias)
         self._a = None
         emb = self.backbone.condition_embedder
         emb.register_forward_hook(self._inject_actions)
@@ -96,13 +108,33 @@ class WorldDiT(nn.Module):
         Returns predicted velocity (noise - data), same shape as x."""
         B = x.shape[0]
         ctx = self.null_ctx.expand(B, -1, -1)
-        if self.use_anchor:
+        extra = None
+        if self.anchor_mode == "concat":
+            Fn = x.shape[2]
+            if anchor is None:
+                cond = torch.zeros(B, x.shape[1] + 1, Fn, *x.shape[3:], device=x.device, dtype=x.dtype)
+                extra = None
+            else:
+                keep = torch.ones(B, device=x.device, dtype=x.dtype)
+                if drop_anchor is not None:
+                    keep = (~drop_anchor).to(x.dtype)
+                z = anchor.to(x.dtype) * keep[:, None, None, None]
+                mask = keep[:, None, None, None, None].expand(B, 1, Fn, *x.shape[3:])
+                cond = torch.cat([z[:, :, None].expand(-1, -1, Fn, -1, -1), mask], 1)
+                # per-frame distance to the anchor: frame f is (Fn-1-f) + ahead frames away
+                dist = ahead[:, None] + torch.arange(Fn - 1, -1, -1, device=x.device)[None]
+                dist = dist.clamp(0, self.ahead_embed[0].num_embeddings - 1)
+                extra = self.ahead_embed(dist) * keep[:, None, None]
+            x = torch.cat([x, cond], 1)
+        if self.anchor_mode == "xattn":
             if anchor is None:
                 anchor = torch.zeros(B, *x.shape[1:2], *x.shape[3:], device=x.device, dtype=x.dtype)
                 ahead = torch.zeros(B, dtype=torch.long, device=x.device)
                 drop_anchor = torch.ones(B, dtype=torch.bool, device=x.device)
             ctx = torch.cat([ctx, self.anchor_embed(anchor, ahead, drop_anchor).to(ctx.dtype)], 1)
         self._a = self.action_embed(actions, drop_actions) if (self.use_actions and actions is not None) else None
+        if extra is not None:
+            self._a = extra if self._a is None else self._a + extra
         try:
             out = self.backbone(x, t * 1000.0, ctx,
                                 enable_diffusion_forcing=True, return_dict=False)[0]
@@ -118,8 +150,10 @@ if __name__ == "__main__":
     y0 = m(x, t, None)
     y1 = m(x, t, a)
     print(f"params {n:.1f}M  out {tuple(y1.shape)}  zero-init action effect {float((y1 - y0).abs().max()):.2e}")
-    m = WorldDiT(use_anchor=True)
     z, k = torch.randn(2, 8, 18, 32), torch.tensor([3, 20])
-    y2, y3 = m(x, t, anchor=z, ahead=k), m(x, t)
-    print(f"anchor model params {sum(p.numel() for p in m.parameters()) / 1e6:.1f}M  out {tuple(y2.shape)}  "
-          f"anchor vs null differ {float((y2 - y3).abs().max()):.2e}")
+    for mode in ("xattn", "concat"):
+        m = WorldDiT(use_anchor=True, anchor_mode=mode)
+        with torch.no_grad():
+            y2, y3 = m(x, t, anchor=z, ahead=k), m(x, t)
+        print(f"anchor[{mode}] params {sum(p.numel() for p in m.parameters()) / 1e6:.1f}M  out {tuple(y2.shape)}  "
+              f"anchor vs null differ {float((y2 - y3).abs().max()):.2e}")

@@ -38,6 +38,7 @@ p.add_argument("--layers", type=int, default=8)
 p.add_argument("--heads", type=int, default=6, help="x64 = model width")
 p.add_argument("--ffn", type=int, default=None, help="default 4x width")
 p.add_argument("--anchor", action="store_true", help="condition on a real future frame (cross-attention)")
+p.add_argument("--anchor-mode", default="concat", choices=["concat", "xattn"])
 p.add_argument("--anchor-max", type=int, default=25, help="anchor up to this many frames past the window (25 = 5 s at 5 fps)")
 p.add_argument("--drop-anchor", type=float, default=0.2, help="null anchor this often: same model also runs free")
 p.add_argument("--anchor-every", type=float, default=4.0, help="seconds between anchors in preview rollouts")
@@ -63,6 +64,7 @@ out = Path(args.out); (out / "ckpts").mkdir(parents=True, exist_ok=True); (out /
 cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else \
     dict(num_layers=args.layers, num_attention_heads=args.heads, ffn_dim=args.ffn or args.heads * 64 * 4)
 model = WorldDiT(use_actions=args.actions, use_anchor=args.anchor, anchor_max_ahead=args.anchor_max,
+                 anchor_mode=args.anchor_mode,
                  num_frame_per_block=args.block, **cfg).to(dev)
 ema = copy.deepcopy(model).eval().requires_grad_(False)
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01,
