@@ -12,6 +12,9 @@ Metrics, on DINOv2 (ViT-S/14) image embeddings, per time after "now":
   drift    mean cosine similarity of each frame to the last context frame, for generated AND real
            frames. Real footage drifts too (you drive somewhere); a good model tracks the real curve,
            a model that "teleports" drops below it.
+  sharpness Laplacian variance of generated / real frames per frame (1.0 = as detailed as real).
+           Our models "melt" by piling up high-frequency junk, so the ratio CLIMBS above 1 as a rollout
+           degrades (blur would push it below 1). Tracks exposure-bias damage that DINO misses.
   fidelity (optional, --fidelity) LPIPS to the real frame at the same time. Only meaningful when the
            generator is told where to go (anchors / actions); otherwise a different plausible future
            is not an error.
@@ -21,6 +24,7 @@ Metrics, on DINOv2 (ViT-S/14) image embeddings, per time after "now":
 import argparse, json
 from pathlib import Path
 import numpy as np, torch, torch.nn.functional as F
+import cv2
 
 p = argparse.ArgumentParser()
 p.add_argument("files", nargs="+")
@@ -79,7 +83,11 @@ for f in args.files:
         half = N // 2
         floor = kid(er[:half, b0:b0 + per].reshape(-1, er.shape[-1]), er[half:, b0:b0 + per].reshape(-1, er.shape[-1]))
         bins.append(dict(t0=b0 / fps, t1=min(T, b0 + per) / fps, kid=float(1000 * kid(g, r)), kid_floor=float(1000 * floor)))
-    res = dict(file=f, n=int(N), fps=fps, drift_gen=drift_g.tolist(), drift_real=drift_r.tolist(), realism=bins)
+    lap = lambda fr: cv2.Laplacian(cv2.cvtColor(fr, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var()
+    sh_g = np.array([[lap(gen[n, t]) for t in range(T)] for n in range(N)]).mean(0)
+    sh_r = np.array([[lap(real[n, t]) for t in range(T)] for n in range(N)]).mean(0)
+    res = dict(file=f, n=int(N), fps=fps, drift_gen=drift_g.tolist(), drift_real=drift_r.tolist(), realism=bins,
+               sharp_gen=sh_g.tolist(), sharp_real=sh_r.tolist(), sharp_ratio=(sh_g / sh_r).tolist())
     if lp is not None:
         with torch.no_grad():
             d = []
@@ -95,7 +103,7 @@ for f in args.files:
           + f"   (real-vs-real floor ~{np.mean([b['kid_floor'] for b in bins]):.1f})")
     for s in (2, 4, 8, int(T / fps)):
         i = min(T - 1, int(s * fps) - 1)
-        print(f"  drift @{s:>2}s: gen {drift_g[i]:.3f}  real {drift_r[i]:.3f}")
+        print(f"  drift @{s:>2}s: gen {drift_g[i]:.3f}  real {drift_r[i]:.3f}   sharpness ratio {sh_g[i] / sh_r[i]:.2f}")
 
 out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 (out / "metrics.json").write_text(json.dumps(results, indent=1))
@@ -103,21 +111,19 @@ out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-ncol = 3 if args.fidelity else 2
+ncol = 3 if args.fidelity else 2   # drift | sharpness | fidelity (KID stays in metrics.json)
 fig, ax = plt.subplots(1, ncol, figsize=(5.2 * ncol, 4))
 for name, r in results.items():
     t = (np.arange(len(r["drift_gen"])) + 1) / r["fps"]
     ax[0].plot(t, r["drift_gen"], label=name)
-    mid = [(b["t0"] + b["t1"]) / 2 for b in r["realism"]]
-    ax[1].plot(mid, [b["kid"] for b in r["realism"]], "o-", label=name)
+    ax[1].plot(t, np.convolve(r["sharp_ratio"], np.ones(5) / 5, mode="same"), label=name)
     if args.fidelity:
         ax[2].plot(t, r["lpips"], label=name)
 first = next(iter(results.values()))
 ax[0].plot((np.arange(len(real_drift)) + 1) / first["fps"], real_drift, "k--", label="real footage")
-ax[1].plot([(b["t0"] + b["t1"]) / 2 for b in first["realism"]], [b["kid_floor"] for b in first["realism"]],
-           "k--", label="real vs real (floor)")
+ax[1].axhline(1.0, color="k", ls="--", label="real footage")
 ax[0].set(title="drift: similarity to last real frame", xlabel="seconds after context", ylabel="cosine (DINOv2)")
-ax[1].set(title="realism: KID vs real frames (lower = better)", xlabel="seconds after context", ylabel="KID x1000")
+ax[1].set(title="melting: sharpness gen / real (1 = real)", xlabel="seconds after context", ylabel="Laplacian-variance ratio")
 if args.fidelity:
     ax[2].set(title="fidelity: LPIPS to the real frame", xlabel="seconds after context", ylabel="LPIPS (lower = closer)")
 for a_ in ax:
