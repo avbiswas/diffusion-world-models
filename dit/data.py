@@ -12,13 +12,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Clips:
-    def __init__(self, split="train", frames=24, stride=3, in_memory=True, seed=0, device=None, anchor_max=0):
+    def __init__(self, split="train", frames=24, stride=3, in_memory=True, seed=0, device=None, anchor_max=0,
+                 multi=None):
         acts = pd.read_parquet(ROOT / "dataset" / "actions.parquet")
         lat = np.load(ROOT / "dataset" / "latents.npy", mmap_mode="r")
         self.lat = np.asarray(lat) if in_memory else lat
         self.act = acts[ACTION_KEYS].to_numpy(np.float32)
         self.frames, self.stride = frames, stride
         self.anchor_max = anchor_max               # >0: also return a future frame up to this many frames ahead
+        # multi=(K, first_lo, first_hi, gap_lo, gap_hi): K anchors, the first at first_lo..first_hi frames
+        # past the window's last frame (negative = inside the window), then gaps of gap_lo..gap_hi
+        self.multi = multi
+        if multi:
+            K, f_lo, f_hi, g_lo, g_hi = multi
+            self.anchor_max = anchor_max = max(0, f_hi + (K - 1) * g_hi)
         span = (frames - 1 + anchor_max) * stride + 1
         ok = (acts.split == split).to_numpy() & acts.usable.to_numpy()
         ep = acts.episode_id.to_numpy()
@@ -47,6 +54,11 @@ class Clips:
         x = x.permute(0, 2, 1, 3, 4).contiguous()                             # [B, C, F, H, W]
         if not self.anchor_max:
             return x, a
+        if self.multi:
+            ahead = self._multi_ahead(len(starts), np) if ahead is None else np.asarray(ahead)
+            ai = starts[:, None] + (self.frames - 1 + ahead) * self.stride      # [B, K]
+            z = torch.from_numpy(self.lat[ai.reshape(-1)].astype(np.float32)).view(*ai.shape, *self.lat.shape[1:])
+            return x, a, z, torch.from_numpy(ahead).long()
         if ahead is None:
             ahead = self.rng.integers(0, self.anchor_max + 1, len(starts))
         ai = starts + (self.frames - 1 + ahead) * self.stride
@@ -60,7 +72,21 @@ class Clips:
             x, a = self.lat_t[idx].float().permute(0, 2, 1, 3, 4).contiguous(), self.act_t[idx]
             if not self.anchor_max:
                 return x, a
+            if self.multi:
+                ahead = self._multi_ahead(batch, torch)
+                z = self.lat_t[st[:, None] + (self.frames - 1 + ahead) * self.stride].float()   # [B, K, C, H, W]
+                return x, a, z, ahead
             ahead = torch.randint(0, self.anchor_max + 1, (batch,), device=self.device)
             z = self.lat_t[st + (self.frames - 1 + ahead) * self.stride].float()
             return x, a, z, ahead
         return self.get(self.rng.choice(self.starts, batch))
+
+    def _multi_ahead(self, B, lib):
+        K, f_lo, f_hi, g_lo, g_hi = self.multi
+        if lib is torch:
+            first = torch.randint(f_lo, f_hi + 1, (B, 1), device=self.device)
+            gaps = torch.randint(g_lo, g_hi + 1, (B, K - 1), device=self.device)
+            return torch.cat([first, first + gaps.cumsum(1)], 1)
+        first = self.rng.integers(f_lo, f_hi + 1, (B, 1))
+        gaps = self.rng.integers(g_lo, g_hi + 1, (B, K - 1))
+        return np.concatenate([first, first + gaps.cumsum(1)], 1)

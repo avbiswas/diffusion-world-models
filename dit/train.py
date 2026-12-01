@@ -38,10 +38,14 @@ p.add_argument("--layers", type=int, default=8)
 p.add_argument("--heads", type=int, default=6, help="x64 = model width")
 p.add_argument("--ffn", type=int, default=None, help="default 4x width")
 p.add_argument("--anchor", action="store_true", help="condition on a real future frame (cross-attention)")
-p.add_argument("--anchor-mode", default="concat", choices=["concat", "xattn"])
+p.add_argument("--anchor-mode", default="multi", choices=["multi", "concat", "xattn"])
+p.add_argument("--anchor-slots", type=int, default=3, help="multi: anchors seen at once")
+p.add_argument("--anchor-first", type=int, nargs=2, default=[-3, 12], help="multi: first anchor, frames past window end (neg = inside the block)")
+p.add_argument("--anchor-gap", type=int, nargs=2, default=[4, 16], help="multi: frames between consecutive anchors")
+p.add_argument("--anchor-loss-weight", type=float, default=1.0, help="multi: extra x0 loss on frames that have an anchor")
 p.add_argument("--anchor-max", type=int, default=25, help="anchor up to this many frames past the window (25 = 5 s at 5 fps)")
 p.add_argument("--drop-anchor", type=float, default=0.2, help="null anchor this often: same model also runs free")
-p.add_argument("--anchor-every", type=float, default=4.0, help="seconds between anchors in preview rollouts")
+p.add_argument("--anchor-every", type=float, default=2.0, help="seconds between anchors in preview rollouts")
 p.add_argument("--drop-actions", type=float, default=0.1, help="for classifier-free guidance later")
 p.add_argument("--sample-every", type=int, default=5000)
 p.add_argument("--ckpt-every", type=int, default=5000)
@@ -63,8 +67,12 @@ out = Path(args.out); (out / "ckpts").mkdir(parents=True, exist_ok=True); (out /
 
 cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else \
     dict(num_layers=args.layers, num_attention_heads=args.heads, ffn_dim=args.ffn or args.heads * 64 * 4)
+MULTI = (args.anchor_slots, *args.anchor_first, *args.anchor_gap) if args.anchor and args.anchor_mode == "multi" else None
+if MULTI:
+    args.anchor_max = args.anchor_first[1] + (args.anchor_slots - 1) * args.anchor_gap[1]
+    (out / "args.json").write_text(json.dumps(vars(args), indent=2))
 model = WorldDiT(use_actions=args.actions, use_anchor=args.anchor, anchor_max_ahead=args.anchor_max,
-                 anchor_mode=args.anchor_mode,
+                 anchor_mode=args.anchor_mode, anchor_slots=args.anchor_slots,
                  num_frame_per_block=args.block, **cfg).to(dev)
 ema = copy.deepcopy(model).eval().requires_grad_(False)
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01,
@@ -77,7 +85,7 @@ fwd = torch.compile(model) if args.compile else model
 
 A_MAX = args.anchor_max if args.anchor else 0
 train = Clips("train", args.frames, args.stride, in_memory=not args.smoke, device=dev if dev == "cuda" else None,
-              anchor_max=A_MAX)
+              anchor_max=A_MAX, multi=MULTI)
 FPS = 30 / args.stride
 N_PREVIEW = int(round(12 * FPS / args.block))                         # 12 s of rollout
 val = Clips("val", args.frames + N_PREVIEW * args.block, args.stride, in_memory=False, seed=1)  # long clips for previews
@@ -133,7 +141,7 @@ def preview():
 
 
 # fixed validation batch: same clips, noise and levels every time, so val loss is comparable
-_vclips = Clips("val", args.frames, args.stride, in_memory=False, seed=2, anchor_max=A_MAX)
+_vclips = Clips("val", args.frames, args.stride, in_memory=False, seed=2, anchor_max=A_MAX, multi=MULTI)
 _g = torch.Generator().manual_seed(0)
 _vstarts = np.random.default_rng(0).choice(_vclips.starts, 4 if args.smoke else 256, replace=False)
 _vb = _vclips.get(np.sort(_vstarts))
@@ -145,8 +153,23 @@ _vt_gen = torch.cat([torch.full((len(_vx), args.frames - args.block), 0.05),    
 
 
 @torch.no_grad()
+def anchor_x0_loss(v, xt, t, z, k, drop=None):
+    """Extra loss for multi anchors: where an anchor sits inside the generated block, the predicted
+    clean frame there (x0 = xt - t * v) must match it. Returns (loss, number of anchored frames)."""
+    Fn = xt.shape[2]
+    x0 = (xt - t[:, None, :, None, None] * v).permute(0, 2, 1, 3, 4)          # [B, F, C, H, W]
+    idx = (Fn - 1 + k).clamp(0, Fn - 1)                                     # [B, K]
+    sel = x0[torch.arange(len(k), device=k.device)[:, None], idx]           # [B, K, C, H, W]
+    valid = (k <= 0) & (k >= -(args.block - 1))
+    if drop is not None:
+        valid = valid & ~drop
+    err = ((sel.float() - z) ** 2).mean(dim=(2, 3, 4))
+    n = valid.sum()
+    return (err * valid).sum() / n.clamp(min=1), n
+
+
 def val_loss():
-    tot_all, tot_blk, tot_anc = 0.0, 0.0, 0.0
+    tot_all, tot_blk, tot_anc, tot_ax0, n_ax0 = 0.0, 0.0, 0.0, 0.0, 0
     for i in range(0, len(_vx), 32):
         x, a, n, t, z, k = (v[i:i + 32].to(dev) for v in (_vx, _va, _vn, _vt_gen, _vz, _vk))
         tt = t[:, None, :, None, None]
@@ -154,23 +177,31 @@ def val_loss():
             v = ema((1 - tt) * x + tt * n, t, a if args.actions else None)          # free (null anchor)
             if args.anchor:
                 va = ema((1 - tt) * x + tt * n, t, a if args.actions else None, anchor=z, ahead=k)
+                if MULTI:
+                    lx, nx = anchor_x0_loss(va.float(), (1 - tt) * x + tt * n, t, z, k)
+                    tot_ax0 += float(lx) * int(nx); n_ax0 += int(nx)
         err = (v.float() - (n - x)) ** 2
         tot_all += err.mean().item() * len(x)
         tot_blk += err[:, :, -args.block:].mean().item() * len(x)   # loss on the generated block only
         if args.anchor:
             tot_anc += ((va.float() - (n - x)) ** 2)[:, :, -args.block:].mean().item() * len(x)
-    return tot_all / len(_vx), tot_blk / len(_vx), tot_anc / len(_vx)
+    return tot_all / len(_vx), tot_blk / len(_vx), tot_anc / len(_vx), tot_ax0 / max(1, n_ax0)
 
 
 log = open(out / "log.jsonl", "a")
-t0, run = time.time(), torch.zeros((), device=dev)
+t0, run, run_a = time.time(), torch.zeros((), device=dev), torch.zeros((), device=dev)
 ema_p, model_p = list(ema.parameters()), list(model.parameters())
 while step < args.steps:
     batch = [b.to(dev, non_blocking=True) for b in train.sample(args.bs)]
     x, a = batch[:2]
     akw = {}
     if args.anchor:
-        akw = dict(anchor=batch[2], ahead=batch[3], drop_anchor=torch.rand(x.shape[0], device=dev) < args.drop_anchor)
+        if MULTI:   # whole sample free with p=drop_anchor, else each slot dropped with p=0.3
+            B_ = x.shape[0]
+            adrop = (torch.rand(B_, 1, device=dev) < args.drop_anchor) | (torch.rand(B_, args.anchor_slots, device=dev) < 0.3)
+        else:
+            adrop = torch.rand(x.shape[0], device=dev) < args.drop_anchor
+        akw = dict(anchor=batch[2], ahead=batch[3], drop_anchor=adrop)
     t = noise_levels(x.shape[0])
     n = torch.randn_like(x)
     tt = t[:, None, :, None, None]
@@ -181,6 +212,10 @@ while step < args.steps:
     with torch.autocast(**amp):
         v = fwd(xt, t, a if args.actions else None, drop if args.actions else None, **akw)
     loss = F.mse_loss(v.float(), n - x)
+    if MULTI and args.anchor_loss_weight > 0:
+        aloss, _ = anchor_x0_loss(v.float(), xt, t, batch[2], batch[3], adrop)
+        loss = loss + args.anchor_loss_weight * aloss
+        run_a += aloss.detach()
     opt.zero_grad(set_to_none=True)
     loss.backward()
     gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -193,15 +228,19 @@ while step < args.steps:
         run = run.item()
         rec = dict(step=step, loss=round(run / args.log_every, 5), grad_norm=round(float(gn), 3),
                    lr=round(lr_at(step), 7), it_s=round(args.log_every / (time.time() - t0), 2))
+        if MULTI:   # "loss" above is the total; the anchor term on its own:
+            rec["anchor_loss"] = round(run_a.item() / args.log_every, 5)
         print(json.dumps(rec), flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
         if not math.isfinite(run):
             raise SystemExit("loss is not finite")
-        run, t0 = torch.zeros((), device=dev), time.time()
+        run, run_a, t0 = torch.zeros((), device=dev), torch.zeros((), device=dev), time.time()
     if step % args.val_every == 0 or step == args.steps:
-        va, vb, vc = val_loss()
+        va, vb, vc, vd = val_loss()
         rec = dict(step=step, val_loss=round(va, 5), val_loss_next_block=round(vb, 5))
         if args.anchor:
             rec["val_loss_next_block_anchored"] = round(vc, 5)
+        if MULTI:
+            rec["val_anchor_loss"] = round(vd, 5)
         print(json.dumps(rec), flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
     if step % args.ckpt_every == 0 or step == args.steps:
         state = dict(model=model.state_dict(), ema=ema.state_dict(), opt=opt.state_dict(), step=step,

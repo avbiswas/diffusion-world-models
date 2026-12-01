@@ -42,7 +42,19 @@ def rollout(model, ctx, n_blocks, steps=8, actions=None, block=4, window=24, ctx
             end = hist.shape[2] + block
             a = actions[:, end - window:end]
         akw = {}
-        if anchors is not None:
+        if anchors is not None and getattr(model, "anchor_mode", None) == "multi":
+            # next K anchors from the first frame of this block onward, within the model's reach
+            last = hist.shape[2] + block - 1
+            nxt = [i for i in sorted(anchors[1]) if i >= last - block + 1 and i - last <= model.anchor_max_ahead]
+            K = model.anchor_slots
+            nxt = nxt[:K]
+            zs = torch.zeros(B, K, *anchors[0].shape[1:2], *anchors[0].shape[3:], device=ctx.device)
+            ah = torch.zeros(B, K, dtype=torch.long, device=ctx.device)
+            dr = torch.ones(B, K, dtype=torch.bool, device=ctx.device)
+            for j, i in enumerate(nxt):
+                zs[:, j], ah[:, j], dr[:, j] = anchors[0][:, :, i], i - last, False
+            akw = dict(anchor=zs, ahead=ah, drop_anchor=dr)
+        elif anchors is not None:
             last = hist.shape[2] + block - 1
             nxt = [i for i in sorted(anchors[1]) if i >= last and i - last <= model.anchor_max_ahead]
             if nxt:

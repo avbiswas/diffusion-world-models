@@ -67,9 +67,14 @@ class AnchorEncoder(nn.Module):
 
 
 class WorldDiT(nn.Module):
-    def __init__(self, use_actions=False, use_anchor=False, anchor_max_ahead=64, anchor_mode="xattn", **cfg):
+    def __init__(self, use_actions=False, use_anchor=False, anchor_max_ahead=64, anchor_mode="xattn",
+                 anchor_slots=3, **cfg):
         super().__init__()
         self.anchor_mode = anchor_mode if use_anchor else None
+        self.anchor_slots = anchor_slots if self.anchor_mode == "multi" else 1
+        if self.anchor_mode == "multi":
+            lat = cfg.get("out_channels", DEFAULT["out_channels"])
+            cfg.setdefault("in_channels", lat + anchor_slots * (lat + 1))   # noisy | K x (anchor, mask)
         if self.anchor_mode == "xattn":
             cfg.setdefault("text_dim", 256)      # anchor tokens carry a whole frame: wider than the null token
         if self.anchor_mode == "concat":
@@ -89,6 +94,13 @@ class WorldDiT(nn.Module):
         if self.anchor_mode == "concat":
             self.ahead_embed = nn.Sequential(nn.Embedding(anchor_max_ahead + 64 + 1, dim), nn.SiLU(), nn.Linear(dim, dim))
             nn.init.zeros_(self.ahead_embed[-1].weight); nn.init.zeros_(self.ahead_embed[-1].bias)
+        if self.anchor_mode == "multi":
+            # per-frame signed distance to each anchor (negative = anchor is earlier in the window)
+            self.dist_off = 64
+            self.dist_embed = nn.Embedding(anchor_max_ahead + 2 * self.dist_off + 1, dim)
+            self.slot_embed = nn.Parameter(torch.zeros(anchor_slots, dim))
+            self.dist_mlp = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim))
+            nn.init.zeros_(self.dist_mlp[-1].weight); nn.init.zeros_(self.dist_mlp[-1].bias)
         self._a = None
         emb = self.backbone.condition_embedder
         emb.register_forward_hook(self._inject_actions)
@@ -126,6 +138,27 @@ class WorldDiT(nn.Module):
                 dist = dist.clamp(0, self.ahead_embed[0].num_embeddings - 1)
                 extra = self.ahead_embed(dist) * keep[:, None, None]
             x = torch.cat([x, cond], 1)
+        if self.anchor_mode == "multi":
+            # anchor: [B, K, C, H, W]; ahead: [B, K] signed frames past the window's last frame
+            # (>= -(F-1)); drop_anchor: [B, K] bool. anchor=None -> all slots empty.
+            Fn, K = x.shape[2], self.anchor_slots
+            if anchor is None:
+                cond = torch.zeros(B, K * (x.shape[1] + 1), Fn, *x.shape[3:], device=x.device, dtype=x.dtype)
+            else:
+                keep = torch.ones(B, K, device=x.device, dtype=x.dtype)
+                if drop_anchor is not None:
+                    keep = (~drop_anchor).to(x.dtype)
+                parts, extra = [], 0
+                back = torch.arange(Fn - 1, -1, -1, device=x.device)[None]
+                for k in range(K):
+                    kk = keep[:, k]
+                    z = anchor[:, k].to(x.dtype) * kk[:, None, None, None]
+                    parts += [z[:, :, None].expand(-1, -1, Fn, -1, -1),
+                              kk[:, None, None, None, None].expand(B, 1, Fn, *x.shape[3:])]
+                    dist = (ahead[:, k:k + 1] + back + self.dist_off).clamp(0, self.dist_embed.num_embeddings - 1)
+                    extra = extra + self.dist_mlp(self.dist_embed(dist) + self.slot_embed[k]) * kk[:, None, None]
+                cond = torch.cat(parts, 1)
+            x = torch.cat([x, cond], 1)
         if self.anchor_mode == "xattn":
             if anchor is None:
                 anchor = torch.zeros(B, *x.shape[1:2], *x.shape[3:], device=x.device, dtype=x.dtype)
@@ -151,9 +184,10 @@ if __name__ == "__main__":
     y1 = m(x, t, a)
     print(f"params {n:.1f}M  out {tuple(y1.shape)}  zero-init action effect {float((y1 - y0).abs().max()):.2e}")
     z, k = torch.randn(2, 8, 18, 32), torch.tensor([3, 20])
-    for mode in ("xattn", "concat"):
+    for mode in ("xattn", "concat", "multi"):
         m = WorldDiT(use_anchor=True, anchor_mode=mode)
+        zz, kk = (z[:, None].repeat(1, 3, 1, 1, 1), torch.tensor([[-2, 6, 15], [0, 9, 20]])) if mode == "multi" else (z, k)
         with torch.no_grad():
-            y2, y3 = m(x, t, anchor=z, ahead=k), m(x, t)
+            y2, y3 = m(x, t, anchor=zz, ahead=kk), m(x, t)
         print(f"anchor[{mode}] params {sum(p.numel() for p in m.parameters()) / 1e6:.1f}M  out {tuple(y2.shape)}  "
               f"anchor vs null differ {float((y2 - y3).abs().max()):.2e}")
