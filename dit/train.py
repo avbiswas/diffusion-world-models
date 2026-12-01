@@ -52,6 +52,10 @@ p.add_argument("--sample-every", type=int, default=5000)
 p.add_argument("--ckpt-every", type=int, default=5000)
 p.add_argument("--log-every", type=int, default=100)
 p.add_argument("--val-every", type=int, default=1000)
+p.add_argument("--ss-p", type=float, default=0.0, help="scheduled sampling: fraction of each batch whose last "
+               "context blocks are replaced by the model's own generation (0 = off)")
+p.add_argument("--ss-blocks", type=int, default=2, help="scheduled sampling: regenerate 1..this many context blocks")
+p.add_argument("--ss-steps", type=int, default=4, help="scheduled sampling: denoising steps for the self-generated blocks")
 p.add_argument("--resume", default=None)
 p.add_argument("--init-from", default=None, help="warm-start weights (EMA) from another checkpoint; "
                "a single-anchor concat checkpoint is mapped onto multi-anchor slot 1")
@@ -125,6 +129,36 @@ def noise_levels(B):
     ctx = torch.rand(B, nb - 1, device=dev) * args.ctx_noise
     lvl[rollout_mode, :-1] = ctx[rollout_mode]
     return lvl.repeat_interleave(args.block, 1)                           # [B, F]
+
+
+@torch.no_grad()
+def self_context(x, a, akw, sel):
+    """Scheduled sampling. For samples `sel`, regenerate the last k context blocks (k in 1..ss_blocks)
+    with the EMA model, one block at a time from the (real) blocks before them, exactly like a rollout.
+    The target block stays real, so the model learns to continue cleanly from its own imperfect frames."""
+    k = int(torch.randint(1, min(args.ss_blocks, nb - 2) + 1, (1,)))
+    xs = x[sel].clone()
+    ts = torch.linspace(1, 0, args.ss_steps + 1, device=dev)
+    for j in range(nb - 1 - k, nb - 1):                                     # context blocks to replace
+        c0, end = j * args.block, (j + 1) * args.block
+        kw = {}
+        if args.anchor:                                                     # anchors are relative to the window end
+            shift = x.shape[2] - end
+            kw = dict(anchor=akw["anchor"][sel], ahead=akw["ahead"][sel] + shift, drop_anchor=akw["drop_anchor"][sel])
+        act = a[sel][:, :end] if args.actions else None
+        z = torch.randn_like(xs[:, :, c0:end])
+        ctx = xs[:, :, :c0]
+        ctx = (1 - args.sample_ctx_t) * ctx + args.sample_ctx_t * torch.randn_like(ctx)
+        for i in range(args.ss_steps):
+            tv = torch.cat([torch.full((len(xs), c0), args.sample_ctx_t, device=dev),
+                            torch.full((len(xs), args.block), float(ts[i]), device=dev)], 1)
+            with torch.autocast(**amp):
+                v = ema(torch.cat([ctx, z], 2), tv, act, **kw)[:, :, -args.block:]
+            z = z + (ts[i + 1] - ts[i]) * v.float()
+        xs[:, :, c0:end] = z
+    x = x.clone()
+    x[sel] = xs
+    return x
 
 
 def lr_at(s):
@@ -226,6 +260,13 @@ while step < args.steps:
             adrop = torch.rand(x.shape[0], device=dev) < args.drop_anchor
         akw = dict(anchor=batch[2], ahead=batch[3], drop_anchor=adrop)
     t = noise_levels(x.shape[0])
+    if args.ss_p > 0:
+        sel = torch.rand(x.shape[0], device=dev) < args.ss_p
+        if sel.any():
+            x = self_context(x, a, akw, sel)
+            # these samples are in the generation setting: lightly-noised context, any level on the target block
+            nctx = (nb - 1) * args.block
+            t[sel, :nctx] = (torch.rand(int(sel.sum()), nb - 1, device=dev) * args.ctx_noise).repeat_interleave(args.block, 1)
     n = torch.randn_like(x)
     tt = t[:, None, :, None, None]
     xt = (1 - tt) * x + tt * n
