@@ -24,7 +24,8 @@ class Clips:
         # past the window's last frame (negative = inside the window), then gaps of gap_lo..gap_hi
         self.multi = multi
         if multi:
-            K, f_lo, f_hi, g_lo, g_hi = multi
+            K, f_lo, f_hi, g_lo, g_hi = multi[:5]
+            self.inblock_p = multi[5] if len(multi) > 5 else None   # P(first anchor inside the block, i.e. <= 0)
             self.anchor_max = anchor_max = max(0, f_hi + (K - 1) * g_hi)
         span = (frames - 1 + anchor_max) * stride + 1
         ok = (acts.split == split).to_numpy() & acts.usable.to_numpy()
@@ -82,11 +83,18 @@ class Clips:
         return self.get(self.rng.choice(self.starts, batch))
 
     def _multi_ahead(self, B, lib):
-        K, f_lo, f_hi, g_lo, g_hi = self.multi
+        K, f_lo, f_hi, g_lo, g_hi = self.multi[:5]
         if lib is torch:
             first = torch.randint(f_lo, f_hi + 1, (B, 1), device=self.device)
+            if self.inblock_p is not None:
+                inb = torch.rand(B, 1, device=self.device) < self.inblock_p
+                first = torch.where(inb, torch.randint(f_lo, 1, (B, 1), device=self.device),
+                                    torch.randint(1, f_hi + 1, (B, 1), device=self.device))
             gaps = torch.randint(g_lo, g_hi + 1, (B, K - 1), device=self.device)
             return torch.cat([first, first + gaps.cumsum(1)], 1)
         first = self.rng.integers(f_lo, f_hi + 1, (B, 1))
+        if self.inblock_p is not None:
+            first = np.where(self.rng.random((B, 1)) < self.inblock_p, self.rng.integers(f_lo, 1, (B, 1)),
+                             self.rng.integers(1, f_hi + 1, (B, 1)))
         gaps = self.rng.integers(g_lo, g_hi + 1, (B, K - 1))
         return np.concatenate([first, first + gaps.cumsum(1)], 1)

@@ -42,7 +42,8 @@ p.add_argument("--anchor-mode", default="multi", choices=["multi", "concat", "xa
 p.add_argument("--anchor-slots", type=int, default=3, help="multi: anchors seen at once")
 p.add_argument("--anchor-first", type=int, nargs=2, default=[-3, 12], help="multi: first anchor, frames past window end (neg = inside the block)")
 p.add_argument("--anchor-gap", type=int, nargs=2, default=[4, 16], help="multi: frames between consecutive anchors")
-p.add_argument("--anchor-loss-weight", type=float, default=1.0, help="multi: extra x0 loss on frames that have an anchor")
+p.add_argument("--anchor-inblock-p", type=float, default=0.5, help="multi: P(first anchor inside the generated block)")
+p.add_argument("--anchor-loss-weight", type=float, default=10.0, help="multi: extra x0 loss on frames that have an anchor")
 p.add_argument("--anchor-max", type=int, default=25, help="anchor up to this many frames past the window (25 = 5 s at 5 fps)")
 p.add_argument("--drop-anchor", type=float, default=0.2, help="null anchor this often: same model also runs free")
 p.add_argument("--anchor-every", type=float, default=2.0, help="seconds between anchors in preview rollouts")
@@ -69,7 +70,7 @@ out = Path(args.out); (out / "ckpts").mkdir(parents=True, exist_ok=True); (out /
 
 cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else \
     dict(num_layers=args.layers, num_attention_heads=args.heads, ffn_dim=args.ffn or args.heads * 64 * 4)
-MULTI = (args.anchor_slots, *args.anchor_first, *args.anchor_gap) if args.anchor and args.anchor_mode == "multi" else None
+MULTI = (args.anchor_slots, *args.anchor_first, *args.anchor_gap, args.anchor_inblock_p) if args.anchor and args.anchor_mode == "multi" else None
 if MULTI:
     args.anchor_max = args.anchor_first[1] + (args.anchor_slots - 1) * args.anchor_gap[1]
     (out / "args.json").write_text(json.dumps(vars(args), indent=2))
