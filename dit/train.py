@@ -53,14 +53,15 @@ out = Path(args.out); (out / "ckpts").mkdir(parents=True, exist_ok=True); (out /
 cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else {}
 model = WorldDiT(use_actions=args.actions, num_frame_per_block=args.block, **cfg).to(dev)
 ema = copy.deepcopy(model).eval().requires_grad_(False)
-opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
+opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01,
+                        fused=dev == "cuda")
 step = 0
 if args.resume:
     ck = torch.load(args.resume, map_location=dev)
     model.load_state_dict(ck["model"]); ema.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"]); step = ck["step"]
 fwd = torch.compile(model) if args.compile else model
 
-train = Clips("train", args.frames, args.stride, in_memory=not args.smoke)
+train = Clips("train", args.frames, args.stride, in_memory=not args.smoke, device=dev if dev == "cuda" else None)
 FPS = 30 / args.stride
 N_PREVIEW = int(round(12 * FPS / args.block))                         # 12 s of rollout
 val = Clips("val", args.frames + N_PREVIEW * args.block, args.stride, in_memory=False, seed=1)  # long clips for previews
@@ -132,7 +133,8 @@ def val_loss():
 
 
 log = open(out / "log.jsonl", "a")
-t0, run = time.time(), 0.0
+t0, run = time.time(), torch.zeros((), device=dev)
+ema_p, model_p = list(ema.parameters()), list(model.parameters())
 while step < args.steps:
     x, a = train.sample(args.bs)
     x, a = x.to(dev, non_blocking=True), a.to(dev, non_blocking=True)
@@ -151,17 +153,17 @@ while step < args.steps:
     gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     opt.step()
     with torch.no_grad():
-        for pe, pm in zip(ema.parameters(), model.parameters()):
-            pe.lerp_(pm, 1 - args.ema)
-    run += loss.item()
+        torch._foreach_lerp_(ema_p, model_p, 1 - args.ema)
+        run += loss.detach()                                              # no per-step GPU sync
     step += 1
     if step % args.log_every == 0:
+        run = run.item()
         rec = dict(step=step, loss=round(run / args.log_every, 5), grad_norm=round(float(gn), 3),
                    lr=round(lr_at(step), 7), it_s=round(args.log_every / (time.time() - t0), 2))
         print(json.dumps(rec), flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
         if not math.isfinite(run):
             raise SystemExit("loss is not finite")
-        run, t0 = 0.0, time.time()
+        run, t0 = torch.zeros((), device=dev), time.time()
     if step % args.val_every == 0 or step == args.steps:
         va, vb = val_loss()
         rec = dict(step=step, val_loss=round(va, 5), val_loss_next_block=round(vb, 5))

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Clips:
-    def __init__(self, split="train", frames=24, stride=3, in_memory=True, seed=0):
+    def __init__(self, split="train", frames=24, stride=3, in_memory=True, seed=0, device=None):
         acts = pd.read_parquet(ROOT / "dataset" / "actions.parquet")
         lat = np.load(ROOT / "dataset" / "latents.npy", mmap_mode="r")
         self.lat = np.asarray(lat) if in_memory else lat
@@ -29,6 +29,12 @@ class Clips:
         self.starts = np.where(all_ok & same_ep)[0]
         self.rng = np.random.default_rng(seed)
         self.split = split
+        self.device = device
+        if device is not None:                      # whole dataset on the GPU: no CPU gather per step
+            self.lat_t = torch.from_numpy(np.asarray(lat)).to(device)
+            self.act_t = torch.from_numpy(self.act).to(device)
+            self.starts_t = torch.from_numpy(self.starts).to(device)
+            self.offs_t = torch.arange(frames, device=device) * stride
 
     def __len__(self):
         return len(self.starts)
@@ -40,4 +46,8 @@ class Clips:
         return x.permute(0, 2, 1, 3, 4).contiguous(), a                       # [B, C, F, H, W]
 
     def sample(self, batch):
+        if self.device is not None:
+            st = self.starts_t[torch.randint(len(self.starts_t), (batch,), device=self.device)]
+            idx = st[:, None] + self.offs_t[None]
+            return self.lat_t[idx].float().permute(0, 2, 1, 3, 4).contiguous(), self.act_t[idx]
         return self.get(self.rng.choice(self.starts, batch))
