@@ -28,8 +28,8 @@ p.add_argument("--bs", type=int, default=32)
 p.add_argument("--lr", type=float, default=3e-4)
 p.add_argument("--warmup", type=int, default=2000)
 p.add_argument("--ema", type=float, default=0.999)
-p.add_argument("--frames", type=int, default=24)
-p.add_argument("--stride", type=int, default=3, help="3 -> 10 fps")
+p.add_argument("--frames", type=int, default=12)
+p.add_argument("--stride", type=int, default=6, help="source is 30 fps: 6 -> 5 fps, 12 frames = 2.4 s span")
 p.add_argument("--block", type=int, default=4)
 p.add_argument("--drop-actions", type=float, default=0.1, help="for classifier-free guidance later")
 p.add_argument("--sample-every", type=int, default=5000)
@@ -61,7 +61,9 @@ if args.resume:
 fwd = torch.compile(model) if args.compile else model
 
 train = Clips("train", args.frames, args.stride, in_memory=not args.smoke)
-val = Clips("val", args.frames + 30 * args.block, args.stride, in_memory=False, seed=1)  # long clips for previews
+FPS = 30 / args.stride
+N_PREVIEW = int(round(12 * FPS / args.block))                         # 12 s of rollout
+val = Clips("val", args.frames + N_PREVIEW * args.block, args.stride, in_memory=False, seed=1)  # long clips for previews
 n_params = sum(p.numel() for p in model.parameters()) / 1e6
 print(f"device={dev} params={n_params:.1f}M actions={args.actions} train_clips={len(train)} "
       f"val_clips={len(val)} start={step}", flush=True)
@@ -95,14 +97,14 @@ def preview():
     x, a = val.get(np.array(val_starts))
     x, a = x.to(dev), a.to(dev)
     keep = args.frames - args.block
-    nblk = 2 if args.smoke else 30                                        # 12 s of rollout
+    nblk = 2 if args.smoke else N_PREVIEW
     gen = rollout(ema, x[:, :, :keep], nblk, steps=8, actions=a if args.actions else None,
                   block=args.block, window=args.frames)
     for k in range(len(val_starts)):
         real = decode(vae, x[k, :, :keep + nblk * args.block])
         fake = decode(vae, torch.cat([x[k, :, :keep], gen[k]], 1))
         write_video(out / "samples" / f"step{step:06d}_clip{k}.mp4", [real, fake],
-                    ["real", f"generated (first {keep / 10:.0f}s = real context)"])
+                    ["real", f"generated (first {keep / FPS:.1f}s = real context)"], fps=FPS)
 
 
 # fixed validation batch: same clips, noise and levels every time, so val loss is comparable

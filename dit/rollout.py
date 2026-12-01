@@ -32,7 +32,8 @@ model.load_state_dict(ck["ema"])
 vae = load_vae(dev)
 block, window = a["block"], a["frames"]
 keep = window - block
-nblk = int(round(args.seconds * 10 / block))
+FPS = 30 / a["stride"]
+nblk = int(round(args.seconds * FPS / block))
 clips = Clips(args.split, keep + nblk * block, a["stride"], in_memory=False, seed=1)
 starts = clips.starts[np.linspace(0, len(clips) - 1, args.clips).astype(int)]
 out = Path(args.out or Path(args.ckpt).parent.parent / "rollouts"); out.mkdir(exist_ok=True)
@@ -53,10 +54,10 @@ for k, s in enumerate(starts):
             aa[:, keep:, 1] = 0.0          # no brake
             g = rollout(model, ctx, nblk, args.steps, aa, block, window, seed=args.seed)  # same seed both sides
             panels.append(decode(vae, torch.cat([ctx[0], g[0]], 1))); labels.append(name)
-        write_video(out / f"{tag}_steer_clip{k}.mp4", panels, labels)
+        write_video(out / f"{tag}_steer_clip{k}.mp4", panels, labels, fps=FPS)
     else:
         g = rollout(model, ctx, nblk, args.steps, act if a["actions"] else None, block, window, seed=args.seed)
         real = decode(vae, x[0])
         fake = decode(vae, torch.cat([ctx[0], g[0]], 1))
-        write_video(out / f"{tag}_clip{k}.mp4", [real, fake], ["real", "generated"])
+        write_video(out / f"{tag}_clip{k}.mp4", [real, fake], ["real", "generated"], fps=FPS)
     print("wrote clip", k, flush=True)
