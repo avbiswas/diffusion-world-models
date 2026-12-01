@@ -20,6 +20,7 @@ p.add_argument("--clips", type=int, default=3)
 p.add_argument("--split", default="test")
 p.add_argument("--steps", type=int, default=8)
 p.add_argument("--seed", type=int, default=0)
+p.add_argument("--ctx-t", type=float, default=0.02, help="noise level kept on context while generating")
 p.add_argument("--steer-demo", action="store_true")
 p.add_argument("--out", default=None)
 args = p.parse_args()
@@ -37,7 +38,7 @@ nblk = int(round(args.seconds * FPS / block))
 clips = Clips(args.split, keep + nblk * block, a["stride"], in_memory=False, seed=1)
 starts = clips.starts[np.linspace(0, len(clips) - 1, args.clips).astype(int)]
 out = Path(args.out or Path(args.ckpt).parent.parent / "rollouts"); out.mkdir(exist_ok=True)
-tag = f"{Path(args.ckpt).stem}_{args.split}"
+tag = f"{Path(args.ckpt).stem}_{args.split}_ctx{args.ctx_t}_s{args.steps}"
 
 for k, s in enumerate(starts):
     x, act = clips.get(np.array([s]))
@@ -52,11 +53,12 @@ for k, s in enumerate(starts):
             aa[:, keep:, 2] = steer        # steering after the real context
             aa[:, keep:, 0] = 1.0          # throttle on
             aa[:, keep:, 1] = 0.0          # no brake
-            g = rollout(model, ctx, nblk, args.steps, aa, block, window, seed=args.seed)  # same seed both sides
+            g = rollout(model, ctx, nblk, args.steps, aa, block, window, ctx_t=args.ctx_t, seed=args.seed)  # same seed both sides
             panels.append(decode(vae, torch.cat([ctx[0], g[0]], 1))); labels.append(name)
         write_video(out / f"{tag}_steer_clip{k}.mp4", panels, labels, fps=FPS)
     else:
-        g = rollout(model, ctx, nblk, args.steps, act if a["actions"] else None, block, window, seed=args.seed)
+        g = rollout(model, ctx, nblk, args.steps, act if a["actions"] else None, block, window,
+                    ctx_t=args.ctx_t, seed=args.seed)
         real = decode(vae, x[0])
         fake = decode(vae, torch.cat([ctx[0], g[0]], 1))
         write_video(out / f"{tag}_clip{k}.mp4", [real, fake], ["real", "generated"], fps=FPS)

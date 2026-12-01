@@ -31,6 +31,11 @@ p.add_argument("--ema", type=float, default=0.999)
 p.add_argument("--frames", type=int, default=12)
 p.add_argument("--stride", type=int, default=6, help="source is 30 fps: 6 -> 5 fps, 12 frames = 2.4 s span")
 p.add_argument("--block", type=int, default=4)
+p.add_argument("--ctx-noise", type=float, default=0.1, help="rollout-mode context noise ~ U(0, this)")
+p.add_argument("--sample-ctx-t", type=float, default=0.02, help="context noise used for preview rollouts")
+p.add_argument("--layers", type=int, default=8)
+p.add_argument("--heads", type=int, default=6, help="x64 = model width")
+p.add_argument("--ffn", type=int, default=None, help="default 4x width")
 p.add_argument("--drop-actions", type=float, default=0.1, help="for classifier-free guidance later")
 p.add_argument("--sample-every", type=int, default=5000)
 p.add_argument("--ckpt-every", type=int, default=5000)
@@ -50,7 +55,8 @@ torch.backends.cuda.matmul.allow_tf32 = True
 out = Path(args.out); (out / "ckpts").mkdir(parents=True, exist_ok=True); (out / "samples").mkdir(exist_ok=True)
 (out / "args.json").write_text(json.dumps(vars(args), indent=2))
 
-cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else {}
+cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else \
+    dict(num_layers=args.layers, num_attention_heads=args.heads, ffn_dim=args.ffn or args.heads * 64 * 4)
 model = WorldDiT(use_actions=args.actions, num_frame_per_block=args.block, **cfg).to(dev)
 ema = copy.deepcopy(model).eval().requires_grad_(False)
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01,
@@ -75,7 +81,7 @@ nb = args.frames // args.block
 def noise_levels(B):
     lvl = torch.sigmoid(torch.randn(B, nb, device=dev))                   # logit-normal
     rollout_mode = torch.rand(B, device=dev) < 0.5
-    ctx = torch.rand(B, nb - 1, device=dev) * 0.1
+    ctx = torch.rand(B, nb - 1, device=dev) * args.ctx_noise
     lvl[rollout_mode, :-1] = ctx[rollout_mode]
     return lvl.repeat_interleave(args.block, 1)                           # [B, F]
 
@@ -99,7 +105,7 @@ def preview():
     x, a = x.to(dev), a.to(dev)
     keep = args.frames - args.block
     nblk = 2 if args.smoke else N_PREVIEW
-    gen = rollout(ema, x[:, :, :keep], nblk, steps=8, actions=a if args.actions else None,
+    gen = rollout(ema, x[:, :, :keep], nblk, steps=8, ctx_t=args.sample_ctx_t, actions=a if args.actions else None,
                   block=args.block, window=args.frames)
     for k in range(len(val_starts)):
         real = decode(vae, x[k, :, :keep + nblk * args.block])
