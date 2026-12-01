@@ -52,6 +52,8 @@ p.add_argument("--ckpt-every", type=int, default=5000)
 p.add_argument("--log-every", type=int, default=100)
 p.add_argument("--val-every", type=int, default=1000)
 p.add_argument("--resume", default=None)
+p.add_argument("--init-from", default=None, help="warm-start weights (EMA) from another checkpoint; "
+               "a single-anchor concat checkpoint is mapped onto multi-anchor slot 1")
 p.add_argument("--smoke", action="store_true", help="tiny model, few steps, CPU/MPS friendly")
 p.add_argument("--compile", action="store_true")
 args = p.parse_args()
@@ -81,6 +83,26 @@ step = 0
 if args.resume:
     ck = torch.load(args.resume, map_location=dev)
     model.load_state_dict(ck["model"]); ema.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"]); step = ck["step"]
+if args.init_from and not args.resume:
+    src = torch.load(args.init_from, map_location="cpu")["ema"]
+    dst = model.state_dict()
+    copied, mapped = 0, []
+    with torch.no_grad():
+        for k, v in src.items():
+            if k in dst and dst[k].shape == v.shape:
+                dst[k].copy_(v); copied += 1
+        w_old, w_new = src.get("backbone.patch_embedding.weight"), dst["backbone.patch_embedding.weight"]
+        if w_old is not None and w_old.shape != w_new.shape:
+            # [noisy | anchor | mask] -> [noisy | slot1 anchor | slot1 mask | other slots = 0]
+            w_new.zero_(); w_new[:, :w_old.shape[1]].copy_(w_old); mapped.append("patch_embedding")
+        if "ahead_embed.0.weight" in src and "dist_embed.weight" in dst:
+            e_old, e_new, off = src["ahead_embed.0.weight"], dst["dist_embed.weight"], model.dist_off
+            n = min(len(e_old), len(e_new) - off)
+            e_new[off:off + n].copy_(e_old[:n]); e_new[:off].copy_(e_old[0])   # negative distances start as 0
+            dst["dist_mlp.1.weight"].copy_(src["ahead_embed.2.weight"]); dst["dist_mlp.1.bias"].copy_(src["ahead_embed.2.bias"])
+            mapped.append("ahead_embed->dist_embed")
+    model.load_state_dict(dst); ema.load_state_dict(dst)
+    print(f"init from {args.init_from}: {copied} tensors copied, mapped {mapped}", flush=True)
 fwd = torch.compile(model) if args.compile else model
 
 A_MAX = args.anchor_max if args.anchor else 0
