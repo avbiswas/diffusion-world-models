@@ -23,6 +23,8 @@
 !/dit/train.py
 !/dit/rollout.py
 !/dit/plot_log.py
+!/dit/gen_rollouts.py
+!/dit/eval_rollout.py
 
 # Cloud GPU scripts
 !/scripts/
