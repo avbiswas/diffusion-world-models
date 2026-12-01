@@ -37,6 +37,10 @@ p.add_argument("--sample-ctx-t", type=float, default=0.02, help="context noise u
 p.add_argument("--layers", type=int, default=8)
 p.add_argument("--heads", type=int, default=6, help="x64 = model width")
 p.add_argument("--ffn", type=int, default=None, help="default 4x width")
+p.add_argument("--anchor", action="store_true", help="condition on a real future frame (cross-attention)")
+p.add_argument("--anchor-max", type=int, default=25, help="anchor up to this many frames past the window (25 = 5 s at 5 fps)")
+p.add_argument("--drop-anchor", type=float, default=0.2, help="null anchor this often: same model also runs free")
+p.add_argument("--anchor-every", type=float, default=4.0, help="seconds between anchors in preview rollouts")
 p.add_argument("--drop-actions", type=float, default=0.1, help="for classifier-free guidance later")
 p.add_argument("--sample-every", type=int, default=5000)
 p.add_argument("--ckpt-every", type=int, default=5000)
@@ -58,7 +62,8 @@ out = Path(args.out); (out / "ckpts").mkdir(parents=True, exist_ok=True); (out /
 
 cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else \
     dict(num_layers=args.layers, num_attention_heads=args.heads, ffn_dim=args.ffn or args.heads * 64 * 4)
-model = WorldDiT(use_actions=args.actions, num_frame_per_block=args.block, **cfg).to(dev)
+model = WorldDiT(use_actions=args.actions, use_anchor=args.anchor, anchor_max_ahead=args.anchor_max,
+                 num_frame_per_block=args.block, **cfg).to(dev)
 ema = copy.deepcopy(model).eval().requires_grad_(False)
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01,
                         fused=dev == "cuda")
@@ -68,12 +73,14 @@ if args.resume:
     model.load_state_dict(ck["model"]); ema.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"]); step = ck["step"]
 fwd = torch.compile(model) if args.compile else model
 
-train = Clips("train", args.frames, args.stride, in_memory=not args.smoke, device=dev if dev == "cuda" else None)
+A_MAX = args.anchor_max if args.anchor else 0
+train = Clips("train", args.frames, args.stride, in_memory=not args.smoke, device=dev if dev == "cuda" else None,
+              anchor_max=A_MAX)
 FPS = 30 / args.stride
 N_PREVIEW = int(round(12 * FPS / args.block))                         # 12 s of rollout
 val = Clips("val", args.frames + N_PREVIEW * args.block, args.stride, in_memory=False, seed=1)  # long clips for previews
 n_params = sum(p.numel() for p in model.parameters()) / 1e6
-print(f"device={dev} params={n_params:.1f}M actions={args.actions} train_clips={len(train)} "
+print(f"device={dev} params={n_params:.1f}M actions={args.actions} anchor={args.anchor} train_clips={len(train)} "
       f"val_clips={len(val)} start={step}", flush=True)
 amp = dict(device_type="cuda", dtype=torch.bfloat16) if dev == "cuda" else dict(device_type="cpu", enabled=False)
 nb = args.frames // args.block
@@ -106,20 +113,30 @@ def preview():
     x, a = x.to(dev), a.to(dev)
     keep = args.frames - args.block
     nblk = 2 if args.smoke else N_PREVIEW
-    gen = rollout(ema, x[:, :, :keep], nblk, steps=args.sample_steps, ctx_t=args.sample_ctx_t, actions=a if args.actions else None,
-                  block=args.block, window=args.frames)
+    kw = dict(steps=args.sample_steps, ctx_t=args.sample_ctx_t, actions=a if args.actions else None,
+              block=args.block, window=args.frames)
+    gen = rollout(ema, x[:, :, :keep], nblk, **kw)
+    if args.anchor:                       # same start, same noise, real frames every anchor_every s as targets
+        every = max(1, int(round(args.anchor_every * FPS)))
+        idx = list(range(keep - 1 + every, x.shape[2], every))
+        gen_a = rollout(ema, x[:, :, :keep], nblk, anchors=(x, idx), **kw)
     for k in range(len(val_starts)):
         real = decode(vae, x[k, :, :keep + nblk * args.block])
         fake = decode(vae, torch.cat([x[k, :, :keep], gen[k]], 1))
-        write_video(out / "samples" / f"step{step:06d}_clip{k}.mp4", [real, fake],
-                    ["real", f"generated (first {keep / FPS:.1f}s = real context)"], fps=FPS)
+        panels, labels = [real, fake], ["real", f"free (first {keep / FPS:.1f}s = real context)"]
+        if args.anchor:
+            panels.append(decode(vae, torch.cat([x[k, :, :keep], gen_a[k]], 1)))
+            labels.append(f"anchored (real frame every {args.anchor_every:g}s)")
+        write_video(out / "samples" / f"step{step:06d}_clip{k}.mp4", panels, labels, fps=FPS)
 
 
 # fixed validation batch: same clips, noise and levels every time, so val loss is comparable
-_vclips = Clips("val", args.frames, args.stride, in_memory=False, seed=2)
+_vclips = Clips("val", args.frames, args.stride, in_memory=False, seed=2, anchor_max=A_MAX)
 _g = torch.Generator().manual_seed(0)
 _vstarts = np.random.default_rng(0).choice(_vclips.starts, 4 if args.smoke else 256, replace=False)
-_vx, _va = _vclips.get(np.sort(_vstarts))
+_vb = _vclips.get(np.sort(_vstarts))
+_vx, _va = _vb[:2]
+_vz, _vk = _vb[2:] if args.anchor else (torch.zeros(len(_vx)), torch.zeros(len(_vx)).long())
 _vn = torch.randn(_vx.shape, generator=_g)
 _vt_gen = torch.cat([torch.full((len(_vx), args.frames - args.block), 0.05),          # generation setting:
                      torch.rand(len(_vx), 1, generator=_g).repeat(1, args.block)], 1)  # clean ctx, noisy block
@@ -127,24 +144,31 @@ _vt_gen = torch.cat([torch.full((len(_vx), args.frames - args.block), 0.05),    
 
 @torch.no_grad()
 def val_loss():
-    tot_all, tot_blk = 0.0, 0.0
+    tot_all, tot_blk, tot_anc = 0.0, 0.0, 0.0
     for i in range(0, len(_vx), 32):
-        x, a, n, t = (v[i:i + 32].to(dev) for v in (_vx, _va, _vn, _vt_gen))
+        x, a, n, t, z, k = (v[i:i + 32].to(dev) for v in (_vx, _va, _vn, _vt_gen, _vz, _vk))
         tt = t[:, None, :, None, None]
         with torch.autocast(**amp):
-            v = ema((1 - tt) * x + tt * n, t, a if args.actions else None)
+            v = ema((1 - tt) * x + tt * n, t, a if args.actions else None)          # free (null anchor)
+            if args.anchor:
+                va = ema((1 - tt) * x + tt * n, t, a if args.actions else None, anchor=z, ahead=k)
         err = (v.float() - (n - x)) ** 2
         tot_all += err.mean().item() * len(x)
         tot_blk += err[:, :, -args.block:].mean().item() * len(x)   # loss on the generated block only
-    return tot_all / len(_vx), tot_blk / len(_vx)
+        if args.anchor:
+            tot_anc += ((va.float() - (n - x)) ** 2)[:, :, -args.block:].mean().item() * len(x)
+    return tot_all / len(_vx), tot_blk / len(_vx), tot_anc / len(_vx)
 
 
 log = open(out / "log.jsonl", "a")
 t0, run = time.time(), torch.zeros((), device=dev)
 ema_p, model_p = list(ema.parameters()), list(model.parameters())
 while step < args.steps:
-    x, a = train.sample(args.bs)
-    x, a = x.to(dev, non_blocking=True), a.to(dev, non_blocking=True)
+    batch = [b.to(dev, non_blocking=True) for b in train.sample(args.bs)]
+    x, a = batch[:2]
+    akw = {}
+    if args.anchor:
+        akw = dict(anchor=batch[2], ahead=batch[3], drop_anchor=torch.rand(x.shape[0], device=dev) < args.drop_anchor)
     t = noise_levels(x.shape[0])
     n = torch.randn_like(x)
     tt = t[:, None, :, None, None]
@@ -153,7 +177,7 @@ while step < args.steps:
     for g in opt.param_groups:
         g["lr"] = lr_at(step)
     with torch.autocast(**amp):
-        v = fwd(xt, t, a if args.actions else None, drop if args.actions else None)
+        v = fwd(xt, t, a if args.actions else None, drop if args.actions else None, **akw)
     loss = F.mse_loss(v.float(), n - x)
     opt.zero_grad(set_to_none=True)
     loss.backward()
@@ -172,8 +196,10 @@ while step < args.steps:
             raise SystemExit("loss is not finite")
         run, t0 = torch.zeros((), device=dev), time.time()
     if step % args.val_every == 0 or step == args.steps:
-        va, vb = val_loss()
+        va, vb, vc = val_loss()
         rec = dict(step=step, val_loss=round(va, 5), val_loss_next_block=round(vb, 5))
+        if args.anchor:
+            rec["val_loss_next_block_anchored"] = round(vc, 5)
         print(json.dumps(rec), flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
     if step % args.ckpt_every == 0 or step == args.steps:
         state = dict(model=model.state_dict(), ema=ema.state_dict(), opt=opt.state_dict(), step=step,

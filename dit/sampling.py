@@ -21,9 +21,13 @@ def load_vae(dev):
 
 
 @torch.no_grad()
-def rollout(model, ctx, n_blocks, steps=8, actions=None, block=4, window=24, ctx_t=0.02, seed=0):
+def rollout(model, ctx, n_blocks, steps=8, actions=None, block=4, window=24, ctx_t=0.02, seed=0, anchors=None):
     """ctx: [B, C, Fc, H, W] real latents (Fc >= window - block).
-    actions: [B, Fc + n_blocks*block, 5] or None. Returns generated latents [B, C, n_blocks*block, H, W]."""
+    actions: [B, Fc + n_blocks*block, 5] or None.
+    anchors: (frames [B, C, N, H, W], indices) for an anchor model: frames[:, :, i] is the target for
+      absolute frame i (counted from the start of ctx). Each block aims at the next anchor at or after
+      its last frame, if it is within the model's reach; otherwise the null anchor.
+    Returns generated latents [B, C, n_blocks*block, H, W]."""
     g = torch.Generator(device=ctx.device).manual_seed(seed)
     B, C, _, H, W = ctx.shape
     hist = ctx
@@ -37,11 +41,18 @@ def rollout(model, ctx, n_blocks, steps=8, actions=None, block=4, window=24, ctx
         if actions is not None:
             end = hist.shape[2] + block
             a = actions[:, end - window:end]
+        akw = {}
+        if anchors is not None:
+            last = hist.shape[2] + block - 1
+            nxt = [i for i in sorted(anchors[1]) if i >= last and i - last <= model.anchor_max_ahead]
+            if nxt:
+                akw = dict(anchor=anchors[0][:, :, nxt[0]],
+                           ahead=torch.full((B,), nxt[0] - last, dtype=torch.long, device=ctx.device))
         ts = torch.linspace(1, 0, steps + 1, device=ctx.device)
         for i in range(steps):
             t = torch.cat([torch.full((B, keep), ctx_t, device=ctx.device),
                            torch.full((B, block), float(ts[i]), device=ctx.device)], 1)
-            v = model(torch.cat([c, x], 2), t, a)[:, :, -block:]
+            v = model(torch.cat([c, x], 2), t, a, **akw)[:, :, -block:]
             x = x + (ts[i + 1] - ts[i]) * v
         out.append(x)
         hist = torch.cat([hist, x], 2)

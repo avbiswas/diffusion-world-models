@@ -28,7 +28,8 @@ dev = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_av
 
 ck = torch.load(args.ckpt, map_location=dev)
 a = ck["args"]
-model = WorldDiT(use_actions=a["actions"], **ck["cfg"]).to(dev).eval()
+model = WorldDiT(use_actions=a["actions"], use_anchor=a.get("anchor", False),
+                 anchor_max_ahead=a.get("anchor_max", 64), **ck["cfg"]).to(dev).eval()
 model.load_state_dict(ck["ema"])
 vae = load_vae(dev)
 block, window = a["block"], a["frames"]
