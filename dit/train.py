@@ -32,6 +32,7 @@ p.add_argument("--frames", type=int, default=12)
 p.add_argument("--stride", type=int, default=6, help="source is 30 fps: 6 -> 5 fps, 12 frames = 2.4 s span")
 p.add_argument("--block", type=int, default=4)
 p.add_argument("--ctx-noise", type=float, default=0.1, help="rollout-mode context noise ~ U(0, this)")
+p.add_argument("--sample-steps", type=int, default=20)
 p.add_argument("--sample-ctx-t", type=float, default=0.02, help="context noise used for preview rollouts")
 p.add_argument("--layers", type=int, default=8)
 p.add_argument("--heads", type=int, default=6, help="x64 = model width")
@@ -105,7 +106,7 @@ def preview():
     x, a = x.to(dev), a.to(dev)
     keep = args.frames - args.block
     nblk = 2 if args.smoke else N_PREVIEW
-    gen = rollout(ema, x[:, :, :keep], nblk, steps=8, ctx_t=args.sample_ctx_t, actions=a if args.actions else None,
+    gen = rollout(ema, x[:, :, :keep], nblk, steps=args.sample_steps, ctx_t=args.sample_ctx_t, actions=a if args.actions else None,
                   block=args.block, window=args.frames)
     for k in range(len(val_starts)):
         real = decode(vae, x[k, :, :keep + nblk * args.block])
