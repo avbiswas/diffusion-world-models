@@ -1,0 +1,31 @@
+[project]
+name = "gta6-world-model"
+version = "0.1.0"
+description = "Latent video world model (VAE + diffusion-forcing DiT) trained on driving gameplay"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.7",
+    "torchvision>=0.22",
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "opencv-python",
+    "lpips",
+    "diffusers",
+    "accelerate",
+    "tqdm",
+    "matplotlib",
+]
+
+[tool.uv]
+package = false
+
+# Linux (cloud GPU): CUDA 12.8 wheels (work with NVIDIA driver >= 570). macOS: regular PyPI wheels (MPS).
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu128", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

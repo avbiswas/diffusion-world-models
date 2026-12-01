@@ -1,0 +1,36 @@
+# Whitelist: ignore everything, then re-include only what's needed to train the VAE and
+# the world model, the environment, and the cloud-GPU scripts.
+/*
+!/.gitignore
+!/README.md
+!/pyproject.toml
+!/uv.lock
+!/.python-version
+
+# VAE: model + training + latent calibration (video/demo renderers stay local)
+!/vae/
+/vae/*
+!/vae/model.py
+!/vae/train.py
+!/vae/calibrate.py
+
+# World model (DiT)
+!/dit/
+/dit/*
+!/dit/model.py
+!/dit/data.py
+!/dit/sampling.py
+!/dit/train.py
+!/dit/rollout.py
+!/dit/plot_log.py
+
+# Cloud GPU scripts
+!/scripts/
+/scripts/*
+!/scripts/a100_setup.sh
+!/scripts/push_to_gpu.sh
+!/scripts/pull_from_gpu.sh
+
+__pycache__/
+*.pyc
+.DS_Store

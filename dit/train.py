@@ -1,0 +1,176 @@
+"""Train the world-model DiT (flow matching + diffusion forcing) on pre-encoded latents.
+
+  # unconditional (option 1)
+  uv run python dit/train.py --out runs/dit_uncond
+  # action-conditioned (option 3)
+  uv run python dit/train.py --actions --out runs/dit_action
+  # quick local check
+  uv run python dit/train.py --smoke
+
+Noise schedule per sample, one noise level per 4-frame block (blocks match the causal mask):
+  50%  "forcing":  every block gets its own level            -> learns all context/noise mixes
+  50%  "rollout":  context blocks ~ U(0, 0.1), last block any -> exactly the generation setting
+Levels for denoised blocks are logit-normal (as in SD3). Loss: MSE on velocity (noise - data).
+"""
+import argparse, copy, json, math, time
+from pathlib import Path
+import numpy as np, torch, torch.nn.functional as F
+from model import WorldDiT
+from data import Clips
+from sampling import rollout, decode, load_vae, write_video
+
+ROOT = Path(__file__).resolve().parents[1]
+p = argparse.ArgumentParser()
+p.add_argument("--out", default=str(ROOT / "runs" / "dit_uncond"))
+p.add_argument("--actions", action="store_true", help="condition on controller inputs (option 3)")
+p.add_argument("--steps", type=int, default=100_000)
+p.add_argument("--bs", type=int, default=32)
+p.add_argument("--lr", type=float, default=3e-4)
+p.add_argument("--warmup", type=int, default=2000)
+p.add_argument("--ema", type=float, default=0.999)
+p.add_argument("--frames", type=int, default=24)
+p.add_argument("--stride", type=int, default=3, help="3 -> 10 fps")
+p.add_argument("--block", type=int, default=4)
+p.add_argument("--drop-actions", type=float, default=0.1, help="for classifier-free guidance later")
+p.add_argument("--sample-every", type=int, default=5000)
+p.add_argument("--ckpt-every", type=int, default=5000)
+p.add_argument("--log-every", type=int, default=100)
+p.add_argument("--val-every", type=int, default=1000)
+p.add_argument("--resume", default=None)
+p.add_argument("--smoke", action="store_true", help="tiny model, few steps, CPU/MPS friendly")
+p.add_argument("--compile", action="store_true")
+args = p.parse_args()
+
+if args.smoke:
+    args.steps, args.bs, args.sample_every, args.ckpt_every, args.log_every, args.warmup = 30, 2, 30, 30, 10, 5
+    args.val_every = 15
+    args.out = str(ROOT / "runs" / "dit_smoke")
+dev = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+torch.backends.cuda.matmul.allow_tf32 = True
+out = Path(args.out); (out / "ckpts").mkdir(parents=True, exist_ok=True); (out / "samples").mkdir(exist_ok=True)
+(out / "args.json").write_text(json.dumps(vars(args), indent=2))
+
+cfg = dict(num_layers=2, num_attention_heads=2) if args.smoke else {}
+model = WorldDiT(use_actions=args.actions, num_frame_per_block=args.block, **cfg).to(dev)
+ema = copy.deepcopy(model).eval().requires_grad_(False)
+opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
+step = 0
+if args.resume:
+    ck = torch.load(args.resume, map_location=dev)
+    model.load_state_dict(ck["model"]); ema.load_state_dict(ck["ema"]); opt.load_state_dict(ck["opt"]); step = ck["step"]
+fwd = torch.compile(model) if args.compile else model
+
+train = Clips("train", args.frames, args.stride, in_memory=not args.smoke)
+val = Clips("val", args.frames + 30 * args.block, args.stride, in_memory=False, seed=1)  # long clips for previews
+n_params = sum(p.numel() for p in model.parameters()) / 1e6
+print(f"device={dev} params={n_params:.1f}M actions={args.actions} train_clips={len(train)} "
+      f"val_clips={len(val)} start={step}", flush=True)
+amp = dict(device_type="cuda", dtype=torch.bfloat16) if dev == "cuda" else dict(device_type="cpu", enabled=False)
+nb = args.frames // args.block
+
+
+def noise_levels(B):
+    lvl = torch.sigmoid(torch.randn(B, nb, device=dev))                   # logit-normal
+    rollout_mode = torch.rand(B, device=dev) < 0.5
+    ctx = torch.rand(B, nb - 1, device=dev) * 0.1
+    lvl[rollout_mode, :-1] = ctx[rollout_mode]
+    return lvl.repeat_interleave(args.block, 1)                           # [B, F]
+
+
+def lr_at(s):
+    if s < args.warmup:
+        return args.lr * s / args.warmup
+    return args.lr * 0.5 * (1 + math.cos(math.pi * (s - args.warmup) / max(1, args.steps - args.warmup)))
+
+
+vae = None
+val_starts = val.starts[np.linspace(0, len(val.starts) - 1, 3).astype(int)] if len(val) else []
+
+
+def preview():
+    global vae
+    if not len(val_starts):
+        return
+    vae = vae or load_vae(dev)
+    x, a = val.get(np.array(val_starts))
+    x, a = x.to(dev), a.to(dev)
+    keep = args.frames - args.block
+    nblk = 2 if args.smoke else 30                                        # 12 s of rollout
+    gen = rollout(ema, x[:, :, :keep], nblk, steps=8, actions=a if args.actions else None,
+                  block=args.block, window=args.frames)
+    for k in range(len(val_starts)):
+        real = decode(vae, x[k, :, :keep + nblk * args.block])
+        fake = decode(vae, torch.cat([x[k, :, :keep], gen[k]], 1))
+        write_video(out / "samples" / f"step{step:06d}_clip{k}.mp4", [real, fake],
+                    ["real", f"generated (first {keep / 10:.0f}s = real context)"])
+
+
+# fixed validation batch: same clips, noise and levels every time, so val loss is comparable
+_vclips = Clips("val", args.frames, args.stride, in_memory=False, seed=2)
+_g = torch.Generator().manual_seed(0)
+_vstarts = np.random.default_rng(0).choice(_vclips.starts, 4 if args.smoke else 256, replace=False)
+_vx, _va = _vclips.get(np.sort(_vstarts))
+_vn = torch.randn(_vx.shape, generator=_g)
+_vt_gen = torch.cat([torch.full((len(_vx), args.frames - args.block), 0.05),          # generation setting:
+                     torch.rand(len(_vx), 1, generator=_g).repeat(1, args.block)], 1)  # clean ctx, noisy block
+
+
+@torch.no_grad()
+def val_loss():
+    tot_all, tot_blk = 0.0, 0.0
+    for i in range(0, len(_vx), 32):
+        x, a, n, t = (v[i:i + 32].to(dev) for v in (_vx, _va, _vn, _vt_gen))
+        tt = t[:, None, :, None, None]
+        with torch.autocast(**amp):
+            v = ema((1 - tt) * x + tt * n, t, a if args.actions else None)
+        err = (v.float() - (n - x)) ** 2
+        tot_all += err.mean().item() * len(x)
+        tot_blk += err[:, :, -args.block:].mean().item() * len(x)   # loss on the generated block only
+    return tot_all / len(_vx), tot_blk / len(_vx)
+
+
+log = open(out / "log.jsonl", "a")
+t0, run = time.time(), 0.0
+while step < args.steps:
+    x, a = train.sample(args.bs)
+    x, a = x.to(dev, non_blocking=True), a.to(dev, non_blocking=True)
+    t = noise_levels(x.shape[0])
+    n = torch.randn_like(x)
+    tt = t[:, None, :, None, None]
+    xt = (1 - tt) * x + tt * n
+    drop = torch.rand(x.shape[0], device=dev) < args.drop_actions
+    for g in opt.param_groups:
+        g["lr"] = lr_at(step)
+    with torch.autocast(**amp):
+        v = fwd(xt, t, a if args.actions else None, drop if args.actions else None)
+    loss = F.mse_loss(v.float(), n - x)
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step()
+    with torch.no_grad():
+        for pe, pm in zip(ema.parameters(), model.parameters()):
+            pe.lerp_(pm, 1 - args.ema)
+    run += loss.item()
+    step += 1
+    if step % args.log_every == 0:
+        rec = dict(step=step, loss=round(run / args.log_every, 5), grad_norm=round(float(gn), 3),
+                   lr=round(lr_at(step), 7), it_s=round(args.log_every / (time.time() - t0), 2))
+        print(json.dumps(rec), flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+        if not math.isfinite(run):
+            raise SystemExit("loss is not finite")
+        run, t0 = 0.0, time.time()
+    if step % args.val_every == 0 or step == args.steps:
+        va, vb = val_loss()
+        rec = dict(step=step, val_loss=round(va, 5), val_loss_next_block=round(vb, 5))
+        print(json.dumps(rec), flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+    if step % args.ckpt_every == 0 or step == args.steps:
+        state = dict(model=model.state_dict(), ema=ema.state_dict(), opt=opt.state_dict(), step=step,
+                     args=vars(args), cfg=model.cfg)
+        torch.save(state, out / "last.pt")
+        torch.save(dict(ema=ema.state_dict(), step=step, args=vars(args), cfg=model.cfg),
+                   out / "ckpts" / f"dit_{step:06d}.pt")              # kept, for the video
+    if step % args.sample_every == 0 or step == args.steps:
+        preview()
+        t0 = time.time()
+print("done", flush=True)
