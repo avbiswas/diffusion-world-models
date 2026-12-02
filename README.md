@@ -5,6 +5,11 @@ the controller inputs read off an on-screen overlay. Every panel not labelled "r
 
 [![Reel: unconditional, scheduled sampling, multi-anchor and action-controlled models](assets/preview.gif)](assets/reel.mp4)
 
+The model renders at 256×144. Any off-the-shelf upscaler makes the output look much better: below,
+the open-source [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) ×4, applied frame by frame.
+
+[![Model output at 256×144 (left) vs Real-ESRGAN ×4 (right)](assets/upscale_preview.gif)](assets/upscale_compare.mp4)
+
 - **Weights:** [huggingface.co/avbiswas/diffusion-world-models](https://huggingface.co/avbiswas/diffusion-world-models)
 - **Data:** [huggingface.co/datasets/avbiswas/diffusion-world-models](https://huggingface.co/datasets/avbiswas/diffusion-world-models)
 
