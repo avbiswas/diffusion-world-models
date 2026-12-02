@@ -88,18 +88,18 @@ The VAE only decodes the preview videos during training. It downloads from the H
 
 The experiments (on the RTX 5090 these ran at about 2.3–7.75 it/s; --compile helps on CUDA):
 
-# 1. Unconditional, 12-frame memory (1.6 s at 5 fps), 20M
+### 1. Unconditional, 12-frame memory (1.6 s at 5 fps), 20M
 ```
 uv run python dit/train.py --out runs/dit_uncond --frames 12 --stride 6 --bs 32 --steps 15000 --compile`
 ```
 
-# 2. Longer memory: 20 frames (3.2 s), 12 layers ≈ 30M
+### 2. Longer memory: 20 frames (3.2 s), 12 layers ≈ 30M
 ```
 uv run python dit/train.py --out runs/dit_long --frames 20 --stride 6 --layers 12 --heads 6 \
   --bs 16 --ctx-noise 0.3 --steps 15000 --compile
 ```
 
-# 3. Scheduled sampling: fine-tune `long` on its own generated context
+### 3. Scheduled sampling: fine-tune `long` on its own generated context
 ```
 
 uv run python dit/train.py --out runs/dit_long_ss --init-from runs/dit_long/ckpts/dit_015000.pt \
@@ -108,7 +108,7 @@ uv run python dit/train.py --out runs/dit_long_ss --init-from runs/dit_long/ckpt
 #    control (same fine-tune, no scheduled sampling): same command with --ss-p 0 --out runs/dit_long_noss
 ```
 
-# 4. Multi-anchor: up to 3 real frames as waypoints, x0 anchor loss, + scheduled sampling
+### 4. Multi-anchor: up to 3 real frames as waypoints, x0 anchor loss, + scheduled sampling
 
 ```
 uv run python dit/train.py --out runs/dit_multi --anchor --anchor-mode multi --anchor-slots 3 \
@@ -116,7 +116,7 @@ uv run python dit/train.py --out runs/dit_multi --anchor --anchor-mode multi --a
   --bs 16 --ctx-noise 0.3 --ss-p 0.5 --steps 20000 --compile
 ```
 
-# 5. Action-conditioned world model (throttle, brake, steer, camera), warm-started from long_ss
+### 5. Action-conditioned world model (throttle, brake, steer, camera), warm-started from long_ss
 ```
 uv run python dit/train.py --out runs/dit_action --actions --init-from runs/dit_long_ss/ckpts/dit_008000.pt \
   --frames 20 --stride 6 --layers 12 --heads 6 --bs 16 --lr 2e-4 --ctx-noise 0.3 --steps 15000 --compile
