@@ -3,7 +3,7 @@
 Small latent video models (20–30M parameters) trained on ~47 minutes of my own GTA 6 driving, with
 the controller inputs read off an on-screen overlay. Every panel not labelled "real" is generated.
 
-[![Reel: unconditional, longer memory, multi-anchor and action-controlled models](assets/preview.gif)](assets/reel.mp4)
+[![Reel: unconditional, scheduled sampling, multi-anchor and action-controlled models](assets/preview.gif)](assets/reel.mp4)
 
 **▶ [Watch the full reel (1.5 min)](assets/reel.mp4)**
 
