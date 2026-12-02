@@ -53,7 +53,9 @@ print(f"{args.ckpt}: window={window} keep={keep} fps={fps:g} T={T} clips={len(st
 
 real_all, gen_all, last_all = [], [], []
 for i in range(0, len(starts), args.bs):
-    x = clips.get(starts[i:i + args.bs])[0].to(dev)                 # [B, C, MAX_CTX+T, H, W]
+    x, act = clips.get(starts[i:i + args.bs])[:2]
+    x, act = x.to(dev), act.to(dev)                                  # [B, C, MAX_CTX+T, H, W], [B, MAX_CTX+T, 5]
+    acts = act[:, MAX_CTX - keep:] if a["actions"] else None         # recorded controller inputs, aligned with ctx
     ctx = x[:, :, MAX_CTX - keep:MAX_CTX]
     anchors = None
     if args.anchor_every > 0:
@@ -61,7 +63,7 @@ for i in range(0, len(starts), args.bs):
         tgt = x[:, :, MAX_CTX - keep:]                               # frame 0 = first context frame
         anchors = (tgt, list(range(keep - 1 + every, tgt.shape[2], every)))
     with torch.no_grad():
-        g = rollout(model, ctx, nblk, args.steps, None, block, window, ctx_t=args.ctx_t,
+        g = rollout(model, ctx, nblk, args.steps, acts, block, window, ctx_t=args.ctx_t,
                     seed=args.seed + i, anchors=anchors)
     for k in range(x.shape[0]):
         real_all.append(decode(vae, x[k, :, MAX_CTX:]))
