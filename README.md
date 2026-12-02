@@ -5,8 +5,6 @@ the controller inputs read off an on-screen overlay. Every panel not labelled "r
 
 [![Reel: unconditional, scheduled sampling, multi-anchor and action-controlled models](assets/preview.gif)](assets/reel.mp4)
 
-**▶ [Watch the full reel (1.5 min)](assets/reel.mp4)**
-
 - **Weights:** [huggingface.co/avbiswas/diffusion-world-models](https://huggingface.co/avbiswas/diffusion-world-models)
 - **Data:** [huggingface.co/datasets/avbiswas/diffusion-world-models](https://huggingface.co/datasets/avbiswas/diffusion-world-models)
 
