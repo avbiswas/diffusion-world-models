@@ -14,7 +14,8 @@ VAE = _vae_mod.VAE  # loaded by path: dit/model.py would shadow vae/model.py
 
 
 def load_vae(dev):
-    ck = torch.load(ROOT / "runs" / "vae" / "vae.pt", map_location=dev)
+    from hub import vae_path               # runs/vae/vae.pt, downloaded from the Hub if missing
+    ck = torch.load(vae_path(), map_location=dev)
     v = VAE(z=ck["z"]).to(dev).eval()
     v.load_state_dict(ck["vae"])
     return v

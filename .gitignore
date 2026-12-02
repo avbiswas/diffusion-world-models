@@ -25,6 +25,7 @@
 !/dit/plot_log.py
 !/dit/gen_rollouts.py
 !/dit/eval_rollout.py
+!/dit/hub.py
 
 # Cloud GPU scripts
 !/scripts/
@@ -32,6 +33,11 @@
 !/scripts/a100_setup.sh
 !/scripts/push_to_gpu.sh
 !/scripts/pull_from_gpu.sh
+!/scripts/export_hub.py
+!/scripts/frames_from_video.py
+
+# README media
+!/assets/
 
 __pycache__/
 *.pyc

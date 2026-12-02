@@ -7,13 +7,13 @@ context before t0 as its window uses, then generates `--seconds` after t0. Outpu
   context_last  [N, H, W, 3]    uint8   last real frame before t0
   fps           float
 
-  uv run python dit/gen_rollouts.py results/uncond/dit_015000.pt --out results/eval/uncond.npz
-  uv run python dit/gen_rollouts.py ckpt.pt --anchor-every 4 --out results/eval/anchored.npz
+  uv run python dit/gen_rollouts.py uncond --out results/eval/uncond.npz
+  uv run python dit/gen_rollouts.py multi --anchor-every 4 --out results/eval/anchored.npz
 """
 import argparse
 from pathlib import Path
 import numpy as np, torch
-from model import WorldDiT
+from hub import load_world_model, ensure_data
 from data import Clips
 from sampling import rollout, decode, load_vae
 
@@ -32,13 +32,8 @@ p.add_argument("--seed", type=int, default=0)
 args = p.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
-ck = torch.load(args.ckpt, map_location=dev)
-a = ck["args"]
-model = WorldDiT(use_actions=a["actions"], use_anchor=a.get("anchor", False),
-                 anchor_max_ahead=a.get("anchor_max", 64), anchor_mode=a.get("anchor_mode", "xattn"),
-                 anchor_slots=a.get("anchor_slots", 3),
-                 **ck["cfg"]).to(dev).eval()
-model.load_state_dict(ck["ema"])
+model, a = load_world_model(args.ckpt, dev)      # Hub name (uncond, multi, ...) or a local .pt
+ensure_data()
 vae = load_vae(dev)
 block, window, stride = a["block"], a["frames"], a["stride"]
 fps = 30 / stride
