@@ -21,13 +21,8 @@ uv run python dit/rollout.py multi --anchor-every 2   # real frames every 2 s as
 uv run python dit/rollout.py uncond --seconds 30      # unconditional, 30 s
 ```
 
-The first run downloads the model, the VAE and the test data it needs (latents + controller inputs,
-~0.8 GB) from the Hub. Each run starts from real context frames of held-out test drives and writes,
-per drive, one raw 256×144 mp4 per stream (`_real`, `_free`, `_anchored`, `_actions`,
-`_steerLEFT`/`_steerRIGHT`, `_gas`/`_brake`) plus an `.npz` with the frames and the exact controller
-inputs fed to the model, into `outputs/<model>/`. Options: `--clips`, `--seconds`, `--steps`
-(denoising steps per block), `--seed`, `--ctx-t`, `--composite` (labelled side-by-side preview).
-It runs on Apple Silicon (MPS), CUDA, or CPU (slowly).
+Note that the first run downloads the model, the VAE and the test data it needs (latents + controller inputs,
+~0.8 GB) from the Hub.
 
 ## Models
 
@@ -48,10 +43,12 @@ It runs on Apple Silicon (MPS), CUDA, or CPU (slowly).
   Actions are added per frame to the timestep embedding (adaLN). Anchors are stacked onto every
   frame as extra input channels with a per-frame distance embedding, plus an x0 loss on anchor frames.
 
-What we found: longer memory alone made late rollouts melt *more*; scheduled sampling helped only
-a little; real anchor frames every 2 s keep the scene on track; and the action model responds to
-the controller (steer left/right swings the scene the right way; full gas vs full brake: 3.2 vs
-1.9 px/frame of forward motion, gas faster in 7 of 8 test drives).
+## Main experiment takeaways (AVB notes)
+
+- longer memory alone made late rollouts melt *more*
+- scheduled sampling helped only a little... longer training may fix that. early models were trained with teacher forcing, which melts faster as the video continues.
+- real anchor frames every 2 s keep the scene on track - this lowers the model's degrees of freedom, so it stays consistent for longer
+- and the action model responds to the controller (steer left/right swings the scene the right way!
 
 ## Data
 
@@ -64,7 +61,9 @@ has the per-frame controller state, `latents.npy` the VAE latents the world mode
 256×144 and full-resolution videos. See the
 [dataset card](https://huggingface.co/datasets/avbiswas/diffusion-world-models) for every file.
 
-## Train the VAE (local)
+## Train the VAE
+
+Train the VAE first to learn the latents. VAE is kept frozen during world model training.
 
 ```sh
 uv run python scripts/frames_from_video.py          # dataset/frames_256x144.npy from the 256x144 videos
@@ -72,23 +71,56 @@ uv run python vae/train.py
 uv run python vae/calibrate.py runs/vae/ckpts/vae_024000.pt   # -> runs/vae/vae.pt
 ```
 
-## Train the world model (cloud GPU)
+## Train the world model (preferably on cloud GPU)
+
+Setup first:
 
 ```sh
-# on the GPU box
-git clone https://github.com/avbiswas/diffusion-world-models gta6
-# from the Mac: send the data (latents, actions, VAE weights)
-scripts/push_to_gpu.sh user@host gta6
-# on the GPU box: system packages, uv, driver/CUDA checks, smoke test, training in tmux
-bash scripts/a100_setup.sh                # unconditional
-RUN=action bash scripts/a100_setup.sh     # action-conditioned
-# from the Mac, any time: checkpoints, preview videos, loss curves
-scripts/pull_from_gpu.sh user@host gta6 dit_uncond
+git clone https://github.com/avbiswas/diffusion-world-models && cd diffusion-world-models
+uv sync
+# the world model trains on latents + controller inputs (~0.8 GB)
+hf download avbiswas/diffusion-world-models --repo-type dataset --local-dir dataset \
+  --include latents.npy --include actions.parquet --include meta.json
+uv run python dit/train.py --smoke        # quick CPU/MPS sanity check
 ```
 
-Outputs per run (`runs/<run>/`): `log.jsonl` (train and val loss), `ckpts/dit_XXXXXX.pt` (EMA
-weights), `last.pt` (resumable), `samples/` (real-vs-generated previews). Any local checkpoint works
-in place of a Hub name: `uv run python dit/rollout.py runs/dit_action/ckpts/dit_015000.pt`.
+The VAE only decodes the preview videos during training. It downloads from the Hub automatically the first time it's needed.
+
+The experiments (on the RTX 5090 these ran at about 2.3–7.75 it/s; --compile helps on CUDA):
+
+# 1. Unconditional, 12-frame memory (1.6 s at 5 fps), 20M
+```
+uv run python dit/train.py --out runs/dit_uncond --frames 12 --stride 6 --bs 32 --steps 15000 --compile`
+```
+
+# 2. Longer memory: 20 frames (3.2 s), 12 layers ≈ 30M
+```
+uv run python dit/train.py --out runs/dit_long --frames 20 --stride 6 --layers 12 --heads 6 \
+  --bs 16 --ctx-noise 0.3 --steps 15000 --compile
+```
+
+# 3. Scheduled sampling: fine-tune `long` on its own generated context
+```
+
+uv run python dit/train.py --out runs/dit_long_ss --init-from runs/dit_long/ckpts/dit_015000.pt \
+  --frames 20 --stride 6 --layers 12 --heads 6 --bs 16 --lr 1.5e-4 --ctx-noise 0.3 \
+  --ss-p 0.5 --ss-blocks 2 --steps 8000 --compile
+#    control (same fine-tune, no scheduled sampling): same command with --ss-p 0 --out runs/dit_long_noss
+```
+
+# 4. Multi-anchor: up to 3 real frames as waypoints, x0 anchor loss, + scheduled sampling
+
+```
+uv run python dit/train.py --out runs/dit_multi --anchor --anchor-mode multi --anchor-slots 3 \
+  --anchor-loss-weight 10 --anchor-inblock-p 0.5 --frames 20 --stride 6 --layers 12 --heads 6 \
+  --bs 16 --ctx-noise 0.3 --ss-p 0.5 --steps 20000 --compile
+```
+
+# 5. Action-conditioned world model (throttle, brake, steer, camera), warm-started from long_ss
+```
+uv run python dit/train.py --out runs/dit_action --actions --init-from runs/dit_long_ss/ckpts/dit_008000.pt \
+  --frames 20 --stride 6 --layers 12 --heads 6 --bs 16 --lr 2e-4 --ctx-noise 0.3 --steps 15000 --compile
+```
 
 ## Evaluation
 
