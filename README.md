@@ -11,7 +11,7 @@ the open-source [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) ×4, appli
 [![Model output at 256×144 (left) vs Real-ESRGAN ×4 (right)](assets/upscale_preview.gif)](assets/upscale_compare.mp4)
 
 - **Weights:** [huggingface.co/avbiswas/diffusion-world-models](https://huggingface.co/avbiswas/diffusion-world-models)
-- **Data:** [huggingface.co/datasets/avbiswas/diffusion-world-models](https://huggingface.co/datasets/avbiswas/diffusion-world-models)
+- **Data:** [huggingface.co/datasets/avbiswas/gta-6-driving-84K](https://huggingface.co/datasets/avbiswas/gta-6-driving-84K)
 
 ## Quickstart: generate videos
 
@@ -58,13 +58,13 @@ Note that the first run downloads the model, the VAE and the test data it needs 
 ## Data
 
 ```sh
-hf download avbiswas/diffusion-world-models --repo-type dataset --local-dir dataset
+hf download avbiswas/gta-6-driving-84K --repo-type dataset --local-dir dataset
 ```
 
 84,681 frames (30 fps) from two sessions, split in time into train / val / test. `actions.parquet`
 has the per-frame controller state, `latents.npy` the VAE latents the world models train on, plus
 256×144 and full-resolution videos. See the
-[dataset card](https://huggingface.co/datasets/avbiswas/diffusion-world-models) for every file.
+[dataset card](https://huggingface.co/datasets/avbiswas/gta-6-driving-84K) for every file.
 
 ## Train the VAE
 
@@ -84,7 +84,7 @@ Setup first:
 git clone https://github.com/avbiswas/diffusion-world-models && cd diffusion-world-models
 uv sync
 # the world model trains on latents + controller inputs (~0.8 GB)
-hf download avbiswas/diffusion-world-models --repo-type dataset --local-dir dataset \
+hf download avbiswas/gta-6-driving-84K --repo-type dataset --local-dir dataset \
   --include latents.npy --include actions.parquet --include meta.json
 uv run python dit/train.py --smoke        # quick CPU/MPS sanity check
 ```

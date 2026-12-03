@@ -1,7 +1,7 @@
 """Pretrained models and data on the Hugging Face Hub.
 
   models: https://huggingface.co/avbiswas/diffusion-world-models            <name>/model.safetensors + <name>/config.json
-  data:   https://huggingface.co/datasets/avbiswas/diffusion-world-models
+  data:   https://huggingface.co/datasets/avbiswas/gta-6-driving-84K
 
 `load_world_model("multi")` downloads (once, into the HF cache) and builds a model; a local
 training checkpoint path (runs/.../dit_XXXXXX.pt) works too. `ensure_data()` puts the files the
@@ -13,7 +13,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_REPO = "avbiswas/diffusion-world-models"
-DATA_REPO = "avbiswas/diffusion-world-models"
+DATA_REPO = "avbiswas/gta-6-driving-84K"
 
 MODELS = {   # name -> what it is (README / --help)
     "uncond":    "unconditional, 12-frame memory (1.6 s), 20M params",

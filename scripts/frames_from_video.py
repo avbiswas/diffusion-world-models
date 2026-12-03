@@ -1,7 +1,7 @@
 """Rebuild dataset/frames_256x144.npy (needed only to retrain the VAE) from the published videos.
 Row i of the array is frame i of actions.parquet: video_256x144_v1.mp4 frames, then v2's.
 
-  hf download avbiswas/diffusion-world-models --repo-type dataset --local-dir dataset
+  hf download avbiswas/gta-6-driving-84K --repo-type dataset --local-dir dataset
   uv run python scripts/frames_from_video.py
 """
 import subprocess
